@@ -416,5 +416,5 @@ For support, email support@cryptovision.pro or open an issue on GitHub.
 ---
 
 <p align="center">
-  Made with ❤️ by CryptoVision Pro Team
+  Made with ❤️ by <a href="https://github.com/Muhammad-Muneeb-Ai"><strong>Muhammad Muneeb</strong></a> — <strong>AI Engineer</strong>
 </p>

@@ -346,9 +346,12 @@ def render_header():
             '<span class="header-emoji">📊</span>'
             '<span>CryptoVision Pro</span>'
             '</h1>'
-            '<p style="color: #888; margin: 4px 0 0 0; font-size: 14px;">'
-            'Real-Time Cryptocurrency Analytics Platform'
-            '</p>',
+            '<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px;">'
+            '<span style="color: #888; font-size: 14px;">Real-Time Cryptocurrency Analytics Platform</span>'
+            '<span style="background: linear-gradient(90deg, rgba(0,204,255,0.16), rgba(153,102,255,0.16)); border: 1px solid rgba(0,204,255,0.35); color: #e2e8f0; padding: 3px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: 0.3px;">'
+            'Built by <span style="color: #00ccff;">Muhammad Muneeb</span> — <span style="color: #00ff88;">AI Engineer</span>'
+            '</span>'
+            '</div>',
             unsafe_allow_html=True
         )
     
@@ -1291,13 +1294,17 @@ def main():
         render_live_data_table(df)
     
     # Footer
-    st.markdown("""
-        <div style="text-align: center; padding: 40px 0; color: #666; font-size: 12px;">
-            <hr style='border-color: rgba(255,255,255,0.1); margin-bottom: 20px;'>
-            <p>CryptoVision Pro © 2024 | Real-Time Cryptocurrency Analytics</p>
-            <p style="font-size: 10px;">Data provided by CoinGecko API | Updates every 60 seconds</p>
-        </div>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        '<div style="text-align: center; padding: 40px 0; color: #666; font-size: 12px;">'
+        '<hr style="border-color: rgba(255,255,255,0.1); margin-bottom: 20px;">'
+        '<p style="color: #a0aec0; font-size: 14px; margin-bottom: 6px;">'
+        'Built with ❤️ by <strong style="color: #00ccff;">Muhammad Muneeb</strong> — <span style="color: #00ff88; font-weight: 600;">AI Engineer</span>'
+        '</p>'
+        '<p>CryptoVision Pro © 2026 | Real-Time Cryptocurrency Analytics</p>'
+        '<p style="font-size: 10px;">Data provided by CoinGecko API &amp; Alternative.me | Updates every 60 seconds</p>'
+        '</div>',
+        unsafe_allow_html=True
+    )
 
     if auto_refresh:
         time.sleep(max(dashboard_config.refresh_seconds, 60))
