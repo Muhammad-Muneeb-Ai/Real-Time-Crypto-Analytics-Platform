@@ -1,0 +1,119 @@
+# CryptoVision Pro - Docker Compose Configuration
+# Complete stack with PostgreSQL and the application
+
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: crypto_vision_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: crypto_vision_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-crypto_vision_pass}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - crypto_network
+
+  # ETL Pipeline Service
+  etl_pipeline:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: production
+    container_name: crypto_vision_etl
+    restart: unless-stopped
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: crypto_vision_db
+      DB_USER: postgres
+      DB_PASSWORD: ${DB_PASSWORD:-crypto_vision_pass}
+      COINGECKO_API_URL: https://api.coingecko.com/api/v3
+      ETL_INTERVAL_MINUTES: 3
+      LOG_LEVEL: INFO
+    volumes:
+      - ../logs:/app/logs
+      - ../data:/app/data
+    command: ["src/etl_pipeline.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - crypto_network
+
+  # Streamlit Dashboard
+  dashboard:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: production
+    container_name: crypto_vision_dashboard
+    restart: unless-stopped
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: crypto_vision_db
+      DB_USER: postgres
+      DB_PASSWORD: ${DB_PASSWORD:-crypto_vision_pass}
+      DASHBOARD_REFRESH_SECONDS: 30
+      LOG_LEVEL: INFO
+    volumes:
+      - ../logs:/app/logs
+      - ../data:/app/data
+    ports:
+      - "8501:8501"
+    command: [
+      "src/dashboard.py",
+      "--server.port=8501",
+      "--server.address=0.0.0.0",
+      "--server.enableCORS=false",
+      "--server.enableXsrfProtection=false"
+    ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      etl_pipeline:
+        condition: service_started
+    networks:
+      - crypto_network
+
+  # Optional: PGAdmin for database management
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: crypto_vision_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@cryptovision.pro}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    networks:
+      - crypto_network
+
+volumes:
+  postgres_data:
+    driver: local
+  pgadmin_data:
+    driver: local
+
+networks:
+  crypto_network:
+    driver: bridge
