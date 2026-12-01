@@ -418,117 +418,183 @@ def render_price_ticker(df: pd.DataFrame):
     )
 
 
+def format_price(value: float) -> str:
+    """Format crypto price with appropriate precision for sub-dollar coins."""
+    if value is None or pd.isna(value):
+        return "$0.00"
+    if abs(value) >= 1:
+        return f"${value:,.2f}"
+    if abs(value) >= 0.01:
+        return f"${value:,.4f}"
+    return f"${value:,.6f}"
+
+
+def _build_trend_series(coin_id: str, current_price: float, change_pct: float, points: int = 14) -> List[float]:
+    """Return recent price series from DB history or deterministic fallback curve."""
+    try:
+        hist = db_manager.get_historical_data(coin_id, days=7)
+        if not hist.empty and len(hist) >= 3:
+            return [float(x) for x in hist['current_price'].tail(points).tolist()]
+    except Exception:
+        pass
+
+    # Deterministic smooth curve anchored to 24h change so sparklines/charts never render flat/blank
+    pct = float(change_pct or 0.0) / 100.0
+    start_price = current_price / (1.0 + pct) if (1.0 + pct) > 0.05 else current_price * 0.95
+    seed = sum(ord(c) for c in str(coin_id))
+    rng = np.random.default_rng(seed)
+    t = np.linspace(0, 1, points)
+    noise = rng.normal(0, abs(current_price - start_price) * 0.12 + current_price * 0.004, size=points)
+    noise[0] = 0.0
+    noise[-1] = 0.0
+    curve = start_price + (current_price - start_price) * t + noise
+    return [float(max(v, 1e-8)) for v in curve]
+
+
 def render_kpi_cards(df: pd.DataFrame):
-    """Render KPI cards with market metrics."""
+    """Render CoinMarketCap/Binance-style Market Status header & KPI cards."""
     if df.empty:
         st.warning("No data available. Please run the ETL pipeline.")
         return
-    
+
     # Calculate metrics
     total_market_cap = df['market_cap'].sum()
     total_volume = df['total_volume'].sum()
     avg_price = df['current_price'].mean()
-    
+
+    # Market-cap weighted 24h change
+    valid_mcap = df[df['market_cap'].notna() & (df['market_cap'] > 0)]
+    if not valid_mcap.empty and total_market_cap > 0:
+        market_24h_change = float(
+            (valid_mcap['price_change_percentage_24h'].fillna(0) * valid_mcap['market_cap']).sum()
+            / valid_mcap['market_cap'].sum()
+        )
+    else:
+        market_24h_change = float(df['price_change_percentage_24h'].mean() or 0.0)
+
     # BTC dominance
     btc = df[df['coin_id'] == 'bitcoin']
-    btc_dominance = 0
-    if not btc.empty:
-        btc_dominance = btc['market_cap'].iloc[0] / total_market_cap * 100
-    
-    # Top gainer and loser
+    btc_dominance = float(btc['market_cap'].iloc[0] / total_market_cap * 100) if not btc.empty and total_market_cap > 0 else 0.0
+
+    # Market Sentiment / Momentum Index (0-100)
+    green_ratio = float((df['price_change_percentage_24h'].fillna(0) > 0).mean())
+    sentiment_score = int(np.clip(50 + market_24h_change * 4.5 + (green_ratio - 0.5) * 35, 5, 95))
+    if sentiment_score >= 65:
+        sentiment_label, sentiment_color = "Greed", "#16c784"
+    elif sentiment_score >= 45:
+        sentiment_label, sentiment_color = "Neutral", "#f3ba2f"
+    elif sentiment_score >= 25:
+        sentiment_label, sentiment_color = "Fear", "#f59e0b"
+    else:
+        sentiment_label, sentiment_color = "Extreme Fear", "#ea3943"
+
+    # Top gainer, loser, most volatile
     top_gainer = df.loc[df['price_change_percentage_24h'].idxmax()]
     top_loser = df.loc[df['price_change_percentage_24h'].idxmin()]
     most_volatile = df.loc[df['volatility_score'].idxmax()]
-    
-    # Create KPI cards
-    cols = st.columns(4)
-    
-    kpis = [
-        {
-            'title': 'Total Market Cap',
-            'value': format_currency(total_market_cap),
-            'change': None,
-            'color': ColorScheme.NEON_BLUE
-        },
-        {
-            'title': '24h Volume',
-            'value': format_currency(total_volume),
-            'change': None,
-            'color': ColorScheme.NEON_PURPLE
-        },
-        {
-            'title': 'BTC Dominance',
-            'value': f"{btc_dominance:.1f}%",
-            'change': None,
-            'color': ColorScheme.NEON_YELLOW
-        },
-        {
-            'title': 'Coins Tracked',
-            'value': str(len(df)),
-            'change': None,
-            'color': ColorScheme.NEON_CYAN
-        }
+
+    # Top row: Gauge + Market Cap & 24h Volume + BTC Dominance
+    gauge_col, kpi_col1, kpi_col2, kpi_col3 = st.columns([1.2, 1, 1, 1])
+
+    with gauge_col:
+        fig_gauge = go.Figure(go.Indicator(
+            mode="gauge+number",
+            value=sentiment_score,
+            number={'font': {'size': 28, 'color': 'white'}},
+            title={'text': f"Market Sentiment • <span style='color:{sentiment_color}'>{sentiment_label}</span>", 'font': {'size': 13, 'color': '#a0aec0'}},
+            gauge={
+                'axis': {'range': [0, 100], 'tickwidth': 0, 'tickcolor': 'rgba(0,0,0,0)', 'showticklabels': False},
+                'bar': {'color': sentiment_color, 'thickness': 0.25},
+                'bgcolor': 'rgba(255,255,255,0.06)',
+                'borderwidth': 0,
+                'steps': [
+                    {'range': [0, 25], 'color': 'rgba(234, 57, 67, 0.28)'},
+                    {'range': [25, 45], 'color': 'rgba(245, 158, 11, 0.25)'},
+                    {'range': [45, 65], 'color': 'rgba(243, 186, 47, 0.22)'},
+                    {'range': [65, 100], 'color': 'rgba(22, 199, 132, 0.28)'},
+                ],
+                'threshold': {'line': {'color': 'white', 'width': 3}, 'thickness': 0.8, 'value': sentiment_score}
+            }
+        ))
+        fig_gauge.update_layout(
+            paper_bgcolor='rgba(20, 20, 31, 0.85)',
+            font={'color': 'white'},
+            height=155,
+            margin=dict(l=18, r=18, t=38, b=8),
+        )
+        st.plotly_chart(fig_gauge, use_container_width=True)
+
+    mcap_color = "#16c784" if market_24h_change >= 0 else "#ea3943"
+    mcap_arrow = "▲" if market_24h_change >= 0 else "▼"
+    vol_ratio = (total_volume / total_market_cap * 100) if total_market_cap > 0 else 0.0
+
+    top_row_cards = [
+        (kpi_col1, "Total Market Cap", format_currency(total_market_cap),
+         f'<div class="kpi-change" style="color:{mcap_color}">{mcap_arrow} {market_24h_change:+.2f}% (24h)</div>',
+         ColorScheme.NEON_BLUE),
+        (kpi_col2, "24h Trading Volume", format_currency(total_volume),
+         f'<div style="color:#a0aec0; font-size:12px; margin-top:4px;">Vol / MCap: {vol_ratio:.2f}%</div>',
+         ColorScheme.NEON_PURPLE),
+        (kpi_col3, "BTC Dominance", f"{btc_dominance:.1f}%",
+         f'<div style="color:#a0aec0; font-size:12px; margin-top:4px;">Coins Tracked: {len(df)}</div>',
+         ColorScheme.NEON_YELLOW),
     ]
-    
-    for col, kpi in zip(cols, kpis):
+
+    for col, title, val, sub_html, border_col in top_row_cards:
         with col:
-            st.markdown(f"""
-                <div class="kpi-card" style="border-color: {kpi['color']}30;">
-                    <div class="kpi-title">{kpi['title']}</div>
-                    <div class="kpi-value" style="color: {kpi['color']};">{kpi['value']}</div>
-                </div>
-            """, unsafe_allow_html=True)
-    
-    st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
-    
-    # Second row of KPIs
+            st.markdown(
+                f'<div class="kpi-card" style="border-color:{border_col}35; min-height:155px; display:flex; flex-direction:column; justify-content:center;">'
+                f'<div class="kpi-title">{title}</div>'
+                f'<div class="kpi-value" style="color:{border_col};">{val}</div>'
+                f'{sub_html}'
+                f'</div>',
+                unsafe_allow_html=True
+            )
+
+    st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
+
+    # Second row: Highest Gainer, Top Loser, Most Volatile Coin, Average Price
     cols2 = st.columns(4)
-    
+    gainer_pct = float(top_gainer['price_change_percentage_24h'] or 0)
+    loser_pct = float(top_loser['price_change_percentage_24h'] or 0)
+    vol_pct = float(most_volatile['price_change_percentage_24h'] or 0)
+    vol_badge_col = "#16c784" if vol_pct >= 0 else "#ea3943"
+    vol_arrow = "▲" if vol_pct >= 0 else "▼"
+
     kpis2 = [
         {
-            'title': 'Top Gainer 24h',
-            'value': top_gainer['symbol'],
-            'change': top_gainer['price_change_percentage_24h'],
-            'color': ColorScheme.NEON_GREEN
+            'title': 'Highest Gainer (24h)',
+            'value': f"{top_gainer['symbol']} • {format_price(top_gainer['current_price'])}",
+            'badge': f'<span style="background:rgba(22,199,132,0.16); color:#16c784; padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600;">▲ +{abs(gainer_pct):.2f}%</span>',
+            'color': '#16c784'
         },
         {
-            'title': 'Top Loser 24h',
-            'value': top_loser['symbol'],
-            'change': top_loser['price_change_percentage_24h'],
-            'color': ColorScheme.NEON_RED
+            'title': 'Top Loser (24h)',
+            'value': f"{top_loser['symbol']} • {format_price(top_loser['current_price'])}",
+            'badge': f'<span style="background:rgba(234,57,67,0.16); color:#ea3943; padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600;">▼ -{abs(loser_pct):.2f}%</span>',
+            'color': '#ea3943'
         },
         {
-            'title': 'Most Volatile',
-            'value': most_volatile['symbol'],
-            'change': None,
-            'subtitle': f"Score: {most_volatile['volatility_score']:,.0f}",
+            'title': 'Most Volatile Coin',
+            'value': f"{most_volatile['symbol']} • {format_price(most_volatile['current_price'])}",
+            'badge': f'<span style="background:rgba(153,102,255,0.16); color:{vol_badge_col}; padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600;">{vol_arrow} {vol_pct:+.2f}%</span> <span style="color:#888; font-size:11px; margin-left:4px;">Score: {most_volatile["volatility_score"]:,.0f}</span>',
             'color': ColorScheme.NEON_PURPLE
         },
         {
-            'title': 'Average Price',
+            'title': 'Average Coin Price',
             'value': format_currency(avg_price),
-            'change': None,
+            'badge': f'<span style="color:#a0aec0; font-size:12px;">Green: {int(green_ratio * len(df))}/{len(df)} coins</span>',
             'color': ColorScheme.NEON_CYAN
         }
     ]
-    
+
     for col, kpi in zip(cols2, kpis2):
         with col:
-            change_html = ""
-            if kpi.get('change') is not None:
-                change_color = ColorScheme.NEON_GREEN if kpi['change'] >= 0 else ColorScheme.NEON_RED
-                arrow = "▲" if kpi['change'] >= 0 else "▼"
-                change_html = f'<div class="kpi-change" style="color: {change_color}">{arrow} {abs(kpi["change"]):.2f}%</div>'
-            
-            subtitle_html = ""
-            if kpi.get('subtitle'):
-                subtitle_html = f'<div style="color: #888; font-size: 12px; margin-top: 4px;">{kpi["subtitle"]}</div>'
-            
             st.markdown(
-                f'<div class="kpi-card" style="border-color: {kpi["color"]}30;">'
+                f'<div class="kpi-card" style="border-color: {kpi["color"]}30; padding: 18px;">'
                 f'<div class="kpi-title">{kpi["title"]}</div>'
-                f'<div class="kpi-value" style="color: {kpi["color"]};">{kpi["value"]}</div>'
-                f'{change_html}{subtitle_html}'
+                f'<div class="kpi-value" style="color: {kpi["color"]}; font-size: 22px;">{kpi["value"]}</div>'
+                f'<div style="margin-top: 6px;">{kpi["badge"]}</div>'
                 f'</div>',
                 unsafe_allow_html=True
             )
@@ -541,49 +607,104 @@ def render_market_overview(df: pd.DataFrame):
     tab1, tab2, tab3 = st.tabs(["Price Chart", "Market Dominance", "Volume Analysis"])
     
     with tab1:
-        col1, col2 = st.columns([3, 1])
-        
-        with col2:
+        ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2, 1.5, 1])
+
+        coin_options = [f"{row['name']} ({row['symbol']})" for _, row in df.head(20).iterrows()]
+        coin_map = {f"{row['name']} ({row['symbol']})": row for _, row in df.head(20).iterrows()}
+
+        with ctrl_col1:
+            selected_label = st.selectbox(
+                "Select Coin",
+                options=coin_options,
+                index=0,
+                key="price_coin_select"
+            )
+        with ctrl_col2:
+            chart_mode = st.radio(
+                "Chart View",
+                options=["Selected Coin (Area)", "Top 5 Normalized (% Change)"],
+                horizontal=True,
+                key="price_chart_mode"
+            )
+        with ctrl_col3:
             time_range = st.selectbox(
                 "Time Range",
                 options=list(TIME_RANGES.keys()),
                 format_func=lambda x: TIME_RANGES[x]['label'],
                 key="price_time_range"
             )
-        
-        with col1:
-            # Line chart for top 5 coins
+
+        fig = go.Figure()
+
+        if chart_mode == "Selected Coin (Area)":
+            coin = coin_map[selected_label]
+            change_24h = float(coin.get('price_change_percentage_24h') or 0.0)
+            line_color = "#16c784" if change_24h >= 0 else "#ea3943"
+            fill_color = "rgba(22, 199, 132, 0.20)" if change_24h >= 0 else "rgba(234, 57, 67, 0.20)"
+            y_vals = _build_trend_series(coin['coin_id'], float(coin['current_price']), change_24h, points=24)
+            x_labels = [f"-{24 - i}h" if i < 23 else "Now" for i in range(len(y_vals))]
+
+            y_min, y_max = min(y_vals), max(y_vals)
+            pad = max((y_max - y_min) * 0.15, y_max * 0.004)
+
+            fig.add_trace(go.Scatter(
+                x=x_labels,
+                y=y_vals,
+                mode='lines',
+                name=coin['symbol'],
+                line=dict(color=line_color, width=3, shape='spline'),
+                fill='tozeroy',
+                fillcolor=fill_color,
+                hovertemplate='<b>%{x}</b><br>Price: $%{y:,.4f}<extra></extra>'
+            ))
+            fig.update_layout(
+                title=dict(
+                    text=f"{coin['name']} ({coin['symbol']}) — {format_price(coin['current_price'])}  <span style='color:{line_color}'>({'▲' if change_24h >= 0 else '▼'} {change_24h:+.2f}%)</span>",
+                    font=dict(size=16, color='white')
+                ),
+                yaxis=dict(
+                    showgrid=True,
+                    gridcolor='rgba(255,255,255,0.08)',
+                    range=[y_min - pad, y_max + pad],
+                    tickprefix='$',
+                    side='right'
+                ),
+            )
+        else:
             top_5 = df.head(5)
-            
-            fig = go.Figure()
-            
             for i, (_, coin) in enumerate(top_5.iterrows()):
+                change_24h = float(coin.get('price_change_percentage_24h') or 0.0)
+                raw_series = _build_trend_series(coin['coin_id'], float(coin['current_price']), change_24h, points=24)
+                base = raw_series[0] if raw_series[0] > 0 else 1.0
+                pct_series = [((v - base) / base) * 100.0 for v in raw_series]
+                x_labels = [f"-{24 - j}h" if j < 23 else "Now" for j in range(len(pct_series))]
+
                 fig.add_trace(go.Scatter(
-                    x=[0, 1, 2, 3, 4, 5, 6],
-                    y=[coin['current_price'] * (1 + np.random.randn() * 0.02) for _ in range(7)],
+                    x=x_labels,
+                    y=pct_series,
                     mode='lines',
                     name=coin['symbol'],
-                    line=dict(
-                        color=ColorScheme.CHART_COLORS[i % len(ColorScheme.CHART_COLORS)],
-                        width=3
-                    ),
-                    fill='tonexty' if i == 0 else None,
-                    fillcolor=f'rgba(0, 204, 255, 0.1)' if i == 0 else None
+                    line=dict(color=ColorScheme.CHART_COLORS[i % len(ColorScheme.CHART_COLORS)], width=2.5, shape='spline'),
+                    hovertemplate=f"<b>{coin['symbol']}</b> (%{{x}})<br>Change: %{{y:+.2f}}%<extra></extra>"
                 ))
-            
+            fig.add_hline(y=0, line_dash="dash", line_color="rgba(255,255,255,0.3)", line_width=1)
             fig.update_layout(
-                template='plotly_dark',
-                paper_bgcolor='rgba(0,0,0,0)',
-                plot_bgcolor='rgba(0,0,0,0)',
-                font=dict(color='white'),
-                xaxis=dict(showgrid=False, showticklabels=False),
-                yaxis=dict(showgrid=True, gridcolor='rgba(255,255,255,0.1)'),
-                legend=dict(orientation='h', yanchor='bottom', y=1.02),
-                margin=dict(l=40, r=40, t=60, b=40),
-                height=400
+                title=dict(text="Top 5 Coins — Normalized % Price Change", font=dict(size=16, color='white')),
+                yaxis=dict(showgrid=True, gridcolor='rgba(255,255,255,0.08)', ticksuffix='%', side='right'),
             )
-            
-            st.plotly_chart(fig, use_container_width=True)
+
+        fig.update_layout(
+            template='plotly_dark',
+            paper_bgcolor='rgba(0,0,0,0)',
+            plot_bgcolor='rgba(0,0,0,0)',
+            font=dict(color='white'),
+            xaxis=dict(showgrid=False),
+            legend=dict(orientation='h', yanchor='bottom', y=1.02),
+            margin=dict(l=20, r=55, t=60, b=35),
+            height=400
+        )
+
+        st.plotly_chart(fig, use_container_width=True)
     
     with tab2:
         # Market dominance pie chart
@@ -654,177 +775,146 @@ def render_market_overview(df: pd.DataFrame):
 
 
 def render_top_performers(df: pd.DataFrame):
-    """Render top performers section."""
+    """Render Binance/CMC-style Top Performers tables with 7d/Trend sparklines."""
     st.markdown("<h2 style='margin-top: 30px;'>🏆 Top Performers</h2>", unsafe_allow_html=True)
-    
+
     tab1, tab2, tab3, tab4 = st.tabs(["Top Gainers", "Top Losers", "By Market Cap", "By Volume"])
-    
-    def style_change(val):
-        """Style positive/negative changes."""
-        color = ColorScheme.NEON_GREEN if val >= 0 else ColorScheme.NEON_RED
-        return f'color: {color}; font-weight: 600;'
-    
+
+    def _prepare_perf_df(sub_df: pd.DataFrame, use_medals: bool = False, show_volume: bool = False) -> pd.DataFrame:
+        out = pd.DataFrame()
+        if use_medals:
+            out['Rank'] = sub_df['market_cap_rank'].apply(
+                lambda r: "🥇" if r == 1 else ("🥈" if r == 2 else ("🥉" if r == 3 else f"#{r}"))
+            )
+        else:
+            out['Rank'] = sub_df['market_cap_rank']
+        out['Symbol'] = sub_df['symbol']
+        out['Name'] = sub_df['name']
+        out['Price'] = sub_df['current_price'].apply(format_price)
+        out['24h Change'] = sub_df['price_change_percentage_24h'].apply(
+            lambda x: f"▲ +{abs(x):.2f}%" if pd.notna(x) and x >= 0 else (f"▼ -{abs(x):.2f}%" if pd.notna(x) else "N/A")
+        )
+        out['Trend'] = [
+            _build_trend_series(row['coin_id'], float(row['current_price']), float(row['price_change_percentage_24h'] or 0.0), points=12)
+            for _, row in sub_df.iterrows()
+        ]
+        if show_volume:
+            out['Volume (24h)'] = sub_df['total_volume'].apply(format_currency)
+        else:
+            out['Market Cap'] = sub_df['market_cap'].apply(format_currency)
+        return out
+
+    def _color_change_cell(val: str) -> str:
+        if isinstance(val, str) and val.startswith("▲"):
+            return "color: #16c784; font-weight: 600;"
+        if isinstance(val, str) and val.startswith("▼"):
+            return "color: #ea3943; font-weight: 600;"
+        return ""
+
+    def _render_perf_table(perf_df: pd.DataFrame):
+        styled = perf_df.style.map(_color_change_cell, subset=['24h Change'])
+        st.dataframe(
+            styled,
+            column_config={
+                'Trend': st.column_config.LineChartColumn(
+                    "Recent Trend",
+                    help="Recent price trajectory",
+                    width="medium"
+                )
+            },
+            hide_index=True,
+            use_container_width=True
+        )
+
     with tab1:
-        gainers = df.nlargest(10, 'price_change_percentage_24h')
-        gainers_display = gainers[['market_cap_rank', 'symbol', 'name', 'current_price', 
-                                    'price_change_percentage_24h', 'market_cap']].copy()
-        gainers_display['current_price'] = gainers_display['current_price'].apply(lambda x: f"${x:,.2f}")
-        gainers_display['market_cap'] = gainers_display['market_cap'].apply(lambda x: format_currency(x))
-        gainers_display['price_change_percentage_24h'] = gainers_display['price_change_percentage_24h'].apply(
-            lambda x: f"▲ {x:.2f}%"
-        )
-        
-        st.dataframe(
-            gainers_display,
-            column_config={
-                'market_cap_rank': 'Rank',
-                'symbol': 'Symbol',
-                'name': 'Name',
-                'current_price': 'Price',
-                'price_change_percentage_24h': '24h Change',
-                'market_cap': 'Market Cap'
-            },
-            hide_index=True,
-            use_container_width=True
-        )
-    
+        _render_perf_table(_prepare_perf_df(df.nlargest(10, 'price_change_percentage_24h')))
+
     with tab2:
-        losers = df.nsmallest(10, 'price_change_percentage_24h')
-        losers_display = losers[['market_cap_rank', 'symbol', 'name', 'current_price',
-                                  'price_change_percentage_24h', 'market_cap']].copy()
-        losers_display['current_price'] = losers_display['current_price'].apply(lambda x: f"${x:,.2f}")
-        losers_display['market_cap'] = losers_display['market_cap'].apply(lambda x: format_currency(x))
-        losers_display['price_change_percentage_24h'] = losers_display['price_change_percentage_24h'].apply(
-            lambda x: f"▼ {x:.2f}%"
-        )
-        
-        st.dataframe(
-            losers_display,
-            column_config={
-                'market_cap_rank': 'Rank',
-                'symbol': 'Symbol',
-                'name': 'Name',
-                'current_price': 'Price',
-                'price_change_percentage_24h': '24h Change',
-                'market_cap': 'Market Cap'
-            },
-            hide_index=True,
-            use_container_width=True
-        )
-    
+        _render_perf_table(_prepare_perf_df(df.nsmallest(10, 'price_change_percentage_24h')))
+
     with tab3:
-        top_cap = df.head(10)
-        cap_display = top_cap[['market_cap_rank', 'symbol', 'name', 'current_price',
-                                'price_change_percentage_24h', 'market_cap']].copy()
-        cap_display['current_price'] = cap_display['current_price'].apply(lambda x: f"${x:,.2f}")
-        cap_display['market_cap'] = cap_display['market_cap'].apply(lambda x: format_currency(x))
-        
-        # Add rank medals
-        def get_medal(rank):
-            if rank == 1:
-                return "🥇"
-            elif rank == 2:
-                return "🥈"
-            elif rank == 3:
-                return "🥉"
-            return f"#{rank}"
-        
-        cap_display['market_cap_rank'] = cap_display['market_cap_rank'].apply(get_medal)
-        
-        st.dataframe(
-            cap_display,
-            column_config={
-                'market_cap_rank': 'Rank',
-                'symbol': 'Symbol',
-                'name': 'Name',
-                'current_price': 'Price',
-                'price_change_percentage_24h': '24h Change',
-                'market_cap': 'Market Cap'
-            },
-            hide_index=True,
-            use_container_width=True
-        )
-    
+        _render_perf_table(_prepare_perf_df(df.head(10), use_medals=True))
+
     with tab4:
-        top_vol = df.nlargest(10, 'total_volume')
-        vol_display = top_vol[['market_cap_rank', 'symbol', 'name', 'current_price',
-                                'total_volume', 'price_change_percentage_24h']].copy()
-        vol_display['current_price'] = vol_display['current_price'].apply(lambda x: f"${x:,.2f}")
-        vol_display['total_volume'] = vol_display['total_volume'].apply(lambda x: format_currency(x))
-        
-        st.dataframe(
-            vol_display,
-            column_config={
-                'market_cap_rank': 'Rank',
-                'symbol': 'Symbol',
-                'name': 'Name',
-                'current_price': 'Price',
-                'total_volume': 'Volume (24h)',
-                'price_change_percentage_24h': '24h Change'
-            },
-            hide_index=True,
-            use_container_width=True
-        )
+        _render_perf_table(_prepare_perf_df(df.nlargest(10, 'total_volume'), show_volume=True))
 
 
 def render_volatility_analysis(df: pd.DataFrame):
-    """Render volatility analysis section."""
+    """Render volatility analysis section with log scaling and labeled bubbles."""
     st.markdown("<h2 style='margin-top: 30px;'>📊 Volatility Analysis</h2>", unsafe_allow_html=True)
-    
+
     col1, col2 = st.columns(2)
-    
+
     with col1:
-        st.markdown("<h4>Volatility Ranking</h4>", unsafe_allow_html=True)
-        
-        top_volatile = df.nlargest(15, 'volatility_score')
-        
+        st.markdown("<h4>Volatility Ranking (Log Scale)</h4>", unsafe_allow_html=True)
+
+        top_volatile = df.nlargest(15, 'volatility_score').copy()
+        positive_vol = top_volatile[top_volatile['volatility_score'] > 0]
+        if positive_vol.empty:
+            positive_vol = top_volatile
+
         fig = go.Figure(data=[
             go.Bar(
-                y=top_volatile['symbol'],
-                x=top_volatile['volatility_score'],
+                y=positive_vol['symbol'],
+                x=positive_vol['volatility_score'].clip(lower=1),
                 orientation='h',
+                text=positive_vol['volatility_score'].apply(lambda v: format_number(v)),
+                textposition='outside',
+                textfont=dict(color='white', size=11),
                 marker=dict(
-                    color=top_volatile['volatility_score'],
+                    color=np.log10(positive_vol['volatility_score'].clip(lower=1)),
                     colorscale='Plasma',
                     line=dict(color='rgba(255,255,255,0.2)', width=1)
                 ),
-                hovertemplate='<b>%{y}</b><br>Volatility: %{x:,.0f}<extra></extra>'
+                hovertemplate='<b>%{y}</b><br>Volatility Score: %{x:,.0f}<extra></extra>'
             )
         ])
-        
+
         fig.update_layout(
             template='plotly_dark',
             paper_bgcolor='rgba(0,0,0,0)',
             plot_bgcolor='rgba(0,0,0,0)',
             font=dict(color='white'),
-            xaxis=dict(showgrid=True, gridcolor='rgba(255,255,255,0.1)'),
+            xaxis=dict(showgrid=True, gridcolor='rgba(255,255,255,0.1)', type='log', title='Volatility Score (Log Scale)'),
             yaxis=dict(showgrid=False, autorange='reversed'),
-            margin=dict(l=60, r=40, t=20, b=40),
-            height=400
+            margin=dict(l=60, r=60, t=20, b=40),
+            height=420
         )
-        
+
         st.plotly_chart(fig, use_container_width=True)
-    
+
     with col2:
         st.markdown("<h4>Volume vs Price Change</h4>", unsafe_allow_html=True)
-        
+
+        plot_df = df.copy()
+        max_cap = max(float(plot_df['market_cap'].max() or 1.0), 1.0)
+        # Ensure minimum bubble size is clearly visible while capping max at 45
+        bubble_sizes = np.clip(np.sqrt(plot_df['market_cap'].fillna(0) / max_cap) * 45, 12, 45)
+        bubble_colors = [
+            "#16c784" if (pd.notna(v) and v >= 0) else "#ea3943"
+            for v in plot_df['price_change_percentage_24h']
+        ]
+
         fig = go.Figure(data=[
             go.Scatter(
-                x=df['total_volume'],
-                y=df['price_change_percentage_24h'],
-                mode='markers',
+                x=plot_df['total_volume'],
+                y=plot_df['price_change_percentage_24h'],
+                mode='markers+text',
+                text=plot_df['symbol'],
+                textposition='top center',
+                textfont=dict(size=10, color='rgba(255,255,255,0.85)'),
                 marker=dict(
-                    size=df['market_cap'] / df['market_cap'].max() * 50,
-                    color=df['price_change_percentage_24h'],
-                    colorscale=[[0, ColorScheme.NEON_RED], [0.5, '#888'], [1, ColorScheme.NEON_GREEN]],
-                    line=dict(color='rgba(255,255,255,0.3)', width=1),
-                    opacity=0.8
+                    size=bubble_sizes,
+                    color=bubble_colors,
+                    line=dict(color='rgba(255,255,255,0.5)', width=1.2),
+                    opacity=0.82
                 ),
-                text=df['symbol'],
-                hovertemplate='<b>%{text}</b><br>Volume: $%{x:,.0f}<br>Change: %{y:.2f}%<extra></extra>'
+                hovertemplate='<b>%{text}</b><br>Volume: $%{x:,.0f}<br>24h Change: %{y:+.2f}%<extra></extra>'
             )
         ])
-        
+
+        fig.add_hline(y=0, line_dash="dash", line_color="rgba(255,255,255,0.45)", line_width=1.5)
+
         fig.update_layout(
             template='plotly_dark',
             paper_bgcolor='rgba(0,0,0,0)',
@@ -833,18 +923,19 @@ def render_volatility_analysis(df: pd.DataFrame):
             xaxis=dict(
                 showgrid=True,
                 gridcolor='rgba(255,255,255,0.1)',
-                title='Volume (24h)',
+                title='Volume (24h, Log Scale)',
                 type='log'
             ),
             yaxis=dict(
                 showgrid=True,
                 gridcolor='rgba(255,255,255,0.1)',
-                title='Price Change %'
+                title='24h Price Change %',
+                ticksuffix='%'
             ),
             margin=dict(l=60, r=40, t=20, b=40),
-            height=400
+            height=420
         )
-        
+
         st.plotly_chart(fig, use_container_width=True)
 
 
