@@ -9,18 +9,20 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import List, Tuple
 
 import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import requests
 import streamlit as st
 
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config import dashboard_config, ColorScheme, TIME_RANGES
+from config import dashboard_config, coingecko_config, ColorScheme, TIME_RANGES
 from database import db_manager
 from analysis import market_analyzer, tech_analyzer
 from utils import (
@@ -451,6 +453,78 @@ def _build_trend_series(coin_id: str, current_price: float, change_pct: float, p
     return [float(max(v, 1e-8)) for v in curve]
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_fear_and_greed() -> Tuple[int, str]:
+    """Fetch live Crypto Fear & Greed Index from Alternative.me (cached 60s)."""
+    try:
+        resp = requests.get("https://api.alternative.me/fng/?limit=1", timeout=8)
+        resp.raise_for_status()
+        payload = resp.json().get("data", [])
+        if payload:
+            val = int(payload[0].get("value", 50))
+            label = str(payload[0].get("value_classification", "Neutral"))
+            return val, label
+    except Exception as exc:
+        logger.warning(f"Fear & Greed API fallback used: {exc}")
+    return 50, "Neutral"
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_coin_market_chart(
+    coin_id: str,
+    time_range: str,
+    fallback_price: float,
+    fallback_change_24h: float
+) -> Tuple[List[str], List[float]]:
+    """Fetch and slice CoinGecko market_chart for the selected time range (cached 60s)."""
+    days_param = 1 if time_range in ("1h", "24h") else (7 if time_range == "7d" else 30)
+    now_utc = datetime.utcnow()
+    cutoff_map = {
+        "1h": now_utc - timedelta(hours=1),
+        "24h": now_utc - timedelta(hours=24),
+        "7d": now_utc - timedelta(days=7),
+        "30d": now_utc - timedelta(days=30),
+    }
+    cutoff = cutoff_map.get(time_range, now_utc - timedelta(hours=24))
+    fmt = "%H:%M" if time_range in ("1h", "24h") else "%b %d"
+
+    try:
+        url = f"{coingecko_config.base_url}/coins/{coin_id}/market_chart"
+        resp = requests.get(
+            url,
+            headers=coingecko_config.headers,
+            params={"vs_currency": "usd", "days": days_param},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        prices = resp.json().get("prices", [])
+        filtered = [
+            (datetime.utcfromtimestamp(ts_ms / 1000.0), float(price))
+            for ts_ms, price in prices
+            if datetime.utcfromtimestamp(ts_ms / 1000.0) >= cutoff
+        ]
+        if len(filtered) >= 2:
+            if len(filtered) > 60:
+                step = max(1, len(filtered) // 60)
+                filtered = filtered[::step]
+            return [dt.strftime(fmt) for dt, _ in filtered], [p for _, p in filtered]
+    except Exception as exc:
+        logger.warning(f"CoinGecko market_chart fallback for {coin_id} ({time_range}): {exc}")
+
+    # Deterministic fallback with accurate timestamps matching the selected time_range
+    num_pts = 13 if time_range == "1h" else (24 if time_range == "24h" else (28 if time_range == "7d" else 30))
+    total_span = now_utc - cutoff
+    times = [cutoff + (total_span * i / max(1, num_pts - 1)) for i in range(num_pts)]
+    y_vals = _build_trend_series(coin_id, fallback_price, fallback_change_24h, points=num_pts)
+    return [dt.strftime(fmt) for dt in times], y_vals
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def run_etl_cached() -> bool:
+    """Run ETL pipeline at most once per 60 seconds to prevent CoinGecko 429 rate limits."""
+    return pipeline.run_etl()
+
+
 def render_kpi_cards(df: pd.DataFrame):
     """Render CoinMarketCap/Binance-style Market Status header & KPI cards."""
     if df.empty:
@@ -476,17 +550,17 @@ def render_kpi_cards(df: pd.DataFrame):
     btc = df[df['coin_id'] == 'bitcoin']
     btc_dominance = float(btc['market_cap'].iloc[0] / total_market_cap * 100) if not btc.empty and total_market_cap > 0 else 0.0
 
-    # Market Sentiment / Momentum Index (0-100)
+    # Real Crypto Fear & Greed Index (Alternative.me, cached 60s)
     green_ratio = float((df['price_change_percentage_24h'].fillna(0) > 0).mean())
-    sentiment_score = int(np.clip(50 + market_24h_change * 4.5 + (green_ratio - 0.5) * 35, 5, 95))
-    if sentiment_score >= 65:
-        sentiment_label, sentiment_color = "Greed", "#16c784"
+    sentiment_score, sentiment_label = fetch_fear_and_greed()
+    if sentiment_score >= 55:
+        sentiment_color = "#16c784"
     elif sentiment_score >= 45:
-        sentiment_label, sentiment_color = "Neutral", "#f3ba2f"
+        sentiment_color = "#f3ba2f"
     elif sentiment_score >= 25:
-        sentiment_label, sentiment_color = "Fear", "#f59e0b"
+        sentiment_color = "#f59e0b"
     else:
-        sentiment_label, sentiment_color = "Extreme Fear", "#ea3943"
+        sentiment_color = "#ea3943"
 
     # Top gainer, loser, most volatile
     top_gainer = df.loc[df['price_change_percentage_24h'].idxmax()]
@@ -577,7 +651,7 @@ def render_kpi_cards(df: pd.DataFrame):
         {
             'title': 'Most Volatile Coin',
             'value': f"{most_volatile['symbol']} • {format_price(most_volatile['current_price'])}",
-            'badge': f'<span style="background:rgba(153,102,255,0.16); color:{vol_badge_col}; padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600;">{vol_arrow} {vol_pct:+.2f}%</span> <span style="color:#888; font-size:11px; margin-left:4px;">Score: {most_volatile["volatility_score"]:,.0f}</span>',
+            'badge': f'<span style="background:rgba(153,102,255,0.16); color:{vol_badge_col}; padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600;">{vol_arrow} {vol_pct:+.2f}%</span> <span style="color:#888; font-size:11px; margin-left:4px;">24h Range: {most_volatile["volatility_score"]:.2f}%</span>',
             'color': ColorScheme.NEON_PURPLE
         },
         {
@@ -641,11 +715,12 @@ def render_market_overview(df: pd.DataFrame):
             change_24h = float(coin.get('price_change_percentage_24h') or 0.0)
             line_color = "#16c784" if change_24h >= 0 else "#ea3943"
             fill_color = "rgba(22, 199, 132, 0.20)" if change_24h >= 0 else "rgba(234, 57, 67, 0.20)"
-            y_vals = _build_trend_series(coin['coin_id'], float(coin['current_price']), change_24h, points=24)
-            x_labels = [f"-{24 - i}h" if i < 23 else "Now" for i in range(len(y_vals))]
+            x_labels, y_vals = fetch_coin_market_chart(
+                coin['coin_id'], time_range, float(coin['current_price']), change_24h
+            )
 
             y_min, y_max = min(y_vals), max(y_vals)
-            pad = max((y_max - y_min) * 0.15, y_max * 0.004)
+            pad = max((y_max - y_min) * 0.15, y_max * 0.002)
 
             fig.add_trace(go.Scatter(
                 x=x_labels,
@@ -659,7 +734,7 @@ def render_market_overview(df: pd.DataFrame):
             ))
             fig.update_layout(
                 title=dict(
-                    text=f"{coin['name']} ({coin['symbol']}) — {format_price(coin['current_price'])}  <span style='color:{line_color}'>({'▲' if change_24h >= 0 else '▼'} {change_24h:+.2f}%)</span>",
+                    text=f"{coin['name']} ({coin['symbol']}) — {TIME_RANGES[time_range]['label']} • {format_price(coin['current_price'])} <span style='color:{line_color}'>({'▲' if change_24h >= 0 else '▼'} {change_24h:+.2f}%)</span>",
                     font=dict(size=16, color='white')
                 ),
                 yaxis=dict(
@@ -674,10 +749,11 @@ def render_market_overview(df: pd.DataFrame):
             top_5 = df.head(5)
             for i, (_, coin) in enumerate(top_5.iterrows()):
                 change_24h = float(coin.get('price_change_percentage_24h') or 0.0)
-                raw_series = _build_trend_series(coin['coin_id'], float(coin['current_price']), change_24h, points=24)
+                x_labels, raw_series = fetch_coin_market_chart(
+                    coin['coin_id'], time_range, float(coin['current_price']), change_24h
+                )
                 base = raw_series[0] if raw_series[0] > 0 else 1.0
                 pct_series = [((v - base) / base) * 100.0 for v in raw_series]
-                x_labels = [f"-{24 - j}h" if j < 23 else "Now" for j in range(len(pct_series))]
 
                 fig.add_trace(go.Scatter(
                     x=x_labels,
@@ -689,7 +765,7 @@ def render_market_overview(df: pd.DataFrame):
                 ))
             fig.add_hline(y=0, line_dash="dash", line_color="rgba(255,255,255,0.3)", line_width=1)
             fig.update_layout(
-                title=dict(text="Top 5 Coins — Normalized % Price Change", font=dict(size=16, color='white')),
+                title=dict(text=f"Top 5 Coins — Normalized % Change ({TIME_RANGES[time_range]['label']})", font=dict(size=16, color='white')),
                 yaxis=dict(showgrid=True, gridcolor='rgba(255,255,255,0.08)', ticksuffix='%', side='right'),
             )
 
@@ -794,7 +870,7 @@ def render_top_performers(df: pd.DataFrame):
         out['24h Change'] = sub_df['price_change_percentage_24h'].apply(
             lambda x: f"▲ +{abs(x):.2f}%" if pd.notna(x) and x >= 0 else (f"▼ -{abs(x):.2f}%" if pd.notna(x) else "N/A")
         )
-        out['Trend'] = [
+        out['7d Trend'] = [
             _build_trend_series(row['coin_id'], float(row['current_price']), float(row['price_change_percentage_24h'] or 0.0), points=12)
             for _, row in sub_df.iterrows()
         ]
@@ -816,9 +892,9 @@ def render_top_performers(df: pd.DataFrame):
         st.dataframe(
             styled,
             column_config={
-                'Trend': st.column_config.LineChartColumn(
-                    "Recent Trend",
-                    help="Recent price trajectory",
+                '7d Trend': st.column_config.LineChartColumn(
+                    "7d Trend",
+                    help="7-day price trajectory",
                     width="medium"
                 )
             },
@@ -846,36 +922,40 @@ def render_volatility_analysis(df: pd.DataFrame):
     col1, col2 = st.columns(2)
 
     with col1:
-        st.markdown("<h4>Volatility Ranking (Log Scale)</h4>", unsafe_allow_html=True)
+        st.markdown("<h4>Volatility Ranking (24h % Range)</h4>", unsafe_allow_html=True)
 
-        top_volatile = df.nlargest(15, 'volatility_score').copy()
-        positive_vol = top_volatile[top_volatile['volatility_score'] > 0]
-        if positive_vol.empty:
-            positive_vol = top_volatile
+        top_volatile = df.nlargest(15, 'volatility_score').sort_values('volatility_score', ascending=False).copy()
 
         fig = go.Figure(data=[
             go.Bar(
-                y=positive_vol['symbol'],
-                x=positive_vol['volatility_score'].clip(lower=1),
+                y=top_volatile['symbol'],
+                x=top_volatile['volatility_score'],
                 orientation='h',
-                text=positive_vol['volatility_score'].apply(lambda v: format_number(v)),
+                text=top_volatile['volatility_score'].apply(lambda v: f"{float(v or 0):.2f}%"),
                 textposition='outside',
                 textfont=dict(color='white', size=11),
                 marker=dict(
-                    color=np.log10(positive_vol['volatility_score'].clip(lower=1)),
+                    color=top_volatile['volatility_score'],
                     colorscale='Plasma',
                     line=dict(color='rgba(255,255,255,0.2)', width=1)
                 ),
-                hovertemplate='<b>%{y}</b><br>Volatility Score: %{x:,.0f}<extra></extra>'
+                hovertemplate='<b>%{y}</b><br>24h Volatility: %{x:.2f}%<extra></extra>'
             )
         ])
 
+        max_vol = float(top_volatile['volatility_score'].max() or 1.0)
         fig.update_layout(
             template='plotly_dark',
             paper_bgcolor='rgba(0,0,0,0)',
             plot_bgcolor='rgba(0,0,0,0)',
             font=dict(color='white'),
-            xaxis=dict(showgrid=True, gridcolor='rgba(255,255,255,0.1)', type='log', title='Volatility Score (Log Scale)'),
+            xaxis=dict(
+                showgrid=True,
+                gridcolor='rgba(255,255,255,0.1)',
+                title='24h Volatility (%)',
+                ticksuffix='%',
+                range=[0, max_vol * 1.18]
+            ),
             yaxis=dict(showgrid=False, autorange='reversed'),
             margin=dict(l=60, r=60, t=20, b=40),
             height=420
@@ -1155,17 +1235,18 @@ def render_sidebar():
 
 
 def _sync_if_stale(df: pd.DataFrame) -> pd.DataFrame:
-    """Sync live CoinGecko data into local DB when empty or stale."""
+    """Sync live CoinGecko data into local DB when empty or stale (>= 60s)."""
+    refresh_interval = max(dashboard_config.refresh_seconds, 60)
     needs_sync = df.empty
     if not needs_sync and 'extracted_at' in df.columns:
         latest_ts = pd.to_datetime(df['extracted_at']).max()
         if pd.notna(latest_ts):
             age_seconds = (datetime.utcnow() - latest_ts.to_pydatetime()).total_seconds()
-            needs_sync = age_seconds >= dashboard_config.refresh_seconds
+            needs_sync = age_seconds >= refresh_interval
 
     if needs_sync:
         with st.spinner("Syncing live market data from CoinGecko..."):
-            if pipeline.run_etl():
+            if run_etl_cached():
                 df = db_manager.get_latest_data(limit=50)
     return df
 
@@ -1214,12 +1295,12 @@ def main():
         <div style="text-align: center; padding: 40px 0; color: #666; font-size: 12px;">
             <hr style='border-color: rgba(255,255,255,0.1); margin-bottom: 20px;'>
             <p>CryptoVision Pro © 2024 | Real-Time Cryptocurrency Analytics</p>
-            <p style="font-size: 10px;">Data provided by CoinGecko API | Updates every 30 seconds</p>
+            <p style="font-size: 10px;">Data provided by CoinGecko API | Updates every 60 seconds</p>
         </div>
     """, unsafe_allow_html=True)
 
     if auto_refresh:
-        time.sleep(dashboard_config.refresh_seconds)
+        time.sleep(max(dashboard_config.refresh_seconds, 60))
         st.session_state.last_refresh = datetime.utcnow()
         st.rerun()
 

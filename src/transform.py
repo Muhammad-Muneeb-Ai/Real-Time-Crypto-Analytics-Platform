@@ -30,26 +30,33 @@ class DataTransformer:
     
     def calculate_volatility_score(
         self, 
-        price_change_24h: Optional[float], 
-        total_volume: Optional[float]
+        price_change_pct_24h: Optional[float], 
+        high_24h: Optional[float] = None,
+        low_24h: Optional[float] = None
     ) -> float:
         """
-        Calculate volatility score.
+        Calculate percentage-based 24h volatility score.
         
-        Formula: abs(price_change_24h) * volume / 1,000,000
+        Formula: ((high_24h - low_24h) / low_24h) * 100
+        Fallback: abs(price_change_percentage_24h)
         
         Args:
-            price_change_24h: 24-hour price change
-            total_volume: Total trading volume
+            price_change_pct_24h: 24-hour percentage price change
+            high_24h: 24-hour high price
+            low_24h: 24-hour low price
             
         Returns:
-            Volatility score
+            Percentage volatility score
         """
-        if price_change_24h is None or total_volume is None:
-            return 0.0
-        
         try:
-            return abs(float(price_change_24h)) * float(total_volume) / 1_000_000
+            if high_24h is not None and low_24h is not None:
+                high_val = float(high_24h)
+                low_val = float(low_24h)
+                if low_val > 0 and high_val >= low_val:
+                    return ((high_val - low_val) / low_val) * 100.0
+            if price_change_pct_24h is not None:
+                return abs(float(price_change_pct_24h))
+            return 0.0
         except (ValueError, TypeError):
             return 0.0
     
@@ -128,9 +135,11 @@ class DataTransformer:
                     coin.get('atl')
                 )
                 
-                # Calculate volatility score
+                # Calculate percentage-based volatility score
                 volatility_score = self.calculate_volatility_score(
-                    price_change_24h, total_volume
+                    price_change_pct,
+                    coin.get('high_24h'),
+                    coin.get('low_24h')
                 )
                 
                 # Parse last_updated timestamp
